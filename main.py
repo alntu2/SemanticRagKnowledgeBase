@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 import uvicorn
@@ -16,20 +16,19 @@ from semantic_cache import SemanticCache
 
 load_dotenv(override=True)
 
-# 初始化核心服務
+# 初始化核心服務 (支援多主題)
 cache = SemanticCache(db_path="./cache_db")
-rag_pipeline = GraphRAGPipeline(db_path="./knowledge_db")
+rag_pipeline = GraphRAGPipeline(db_path="./knowledge_db", graph_dir="./graph_data")
 
-# 多輪對話記憶庫 (In-Memory Conversation Session Storage)
-conversation_history: List[Dict[str, str]] = []
+# 多輪對話記憶庫 (按主題隔離)
+conversation_histories: Dict[str, List[Dict[str, str]]] = {}
 
-app = FastAPI(title="語意快取與 GraphRAG 知識庫系統")
+app = FastAPI(title="語意快取與 GraphRAG 多主題知識庫系統")
 
 
 def get_current_memory_mb() -> float:
     """取得當前行程實際佔用的實體記憶體 (RSS MB)"""
     try:
-        # macOS 下 ru_maxrss 單位為 bytes，Linux 為 KB
         usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         if sys.platform == "darwin":
             return round(usage / (1024 * 1024), 2)
@@ -41,11 +40,13 @@ def get_current_memory_mb() -> float:
 
 class QueryRequest(BaseModel):
     question: str
+    topic: str = "default"
     include_history: bool = True
 
 
 class QueryResponse(BaseModel):
     answer: str
+    topic: str
     is_cached: bool
     latency_ms: float
     similarity_score: Optional[float] = None
@@ -57,31 +58,54 @@ class QueryResponse(BaseModel):
 class IngestRequest(BaseModel):
     title: str
     content: str
+    topic: str = "default"
+
+
+class CreateTopicRequest(BaseModel):
+    topic: str
+
+
+@app.get("/api/topics")
+def handle_list_topics():
+    return {"topics": rag_pipeline.list_topics()}
+
+
+@app.post("/api/topics")
+def handle_create_topic(req: CreateTopicRequest):
+    topic_name = req.topic.strip()
+    if not topic_name:
+        raise HTTPException(status_code=400, detail="主題名稱不能為空")
+    # 初始化主題資源
+    rag_pipeline.get_kg(topic_name)
+    rag_pipeline.get_collection(topic_name)
+    return {"status": "success", "topic": topic_name, "topics": rag_pipeline.list_topics()}
 
 
 @app.post("/api/query", response_model=QueryResponse)
 def handle_query(req: QueryRequest):
-    global conversation_history
     question = req.question.strip()
+    topic = req.topic.strip() or "default"
     if not question:
         raise HTTPException(status_code=400, detail="問題不能為空")
 
     start_time = time.time()
+    history = conversation_histories.setdefault(topic, [])
 
-    # 1. 優先查詢語意快取
-    cached_result = cache.get(question)
+    # 1. 優先查詢指定主題的語意快取
+    cached_result = cache.get(question, topic=topic)
     if cached_result:
         answer, similarity = cached_result
         total_time = (time.time() - start_time) * 1000
 
-        # 寫入多輪對話歷史
-        conversation_history.append({"role": "user", "text": question})
-        conversation_history.append({"role": "assistant", "text": answer})
-        if len(conversation_history) > 10:
-            conversation_history = conversation_history[-10:]
+        # 寫入主題歷史
+        history.append({"role": "user", "text": question})
+        history.append({"role": "assistant", "text": answer})
+        if len(history) > 10:
+            conversation_histories[topic] = history[-10:]
 
         return QueryResponse(
             answer=answer,
+            topic=topic,
             is_cached=True,
             latency_ms=round(total_time, 2),
             similarity_score=round(similarity, 4),
@@ -90,29 +114,30 @@ def handle_query(req: QueryRequest):
             current_memory_mb=get_current_memory_mb(),
         )
 
-    # 2. 快取未命中：執行 GraphRAG 混合檢索 (若啟用記憶，附帶上下文)
+    # 2. 快取未命中：執行主題 GraphRAG 混合檢索
     context_prefix = ""
-    if req.include_history and conversation_history:
+    if req.include_history and history:
         recent_context = "\n".join(
-            [f"{m['role']}: {m['text']}" for m in conversation_history[-4:]]
+            [f"{m['role']}: {m['text']}" for m in history[-4:]]
         )
         context_prefix = f"【近期對話歷史記憶】\n{recent_context}\n\n"
 
     augmented_question = context_prefix + question if context_prefix else question
-    rag_result = rag_pipeline.query(augmented_question)
+    rag_result = rag_pipeline.query(augmented_question, topic=topic)
     answer = rag_result["answer"]
 
-    # 3. 寫入快取庫與對話記憶
-    cache.set(question, answer)
-    conversation_history.append({"role": "user", "text": question})
-    conversation_history.append({"role": "assistant", "text": answer})
-    if len(conversation_history) > 10:
-        conversation_history = conversation_history[-10:]
+    # 3. 寫入快取與記憶
+    cache.set(question, answer, topic=topic)
+    history.append({"role": "user", "text": question})
+    history.append({"role": "assistant", "text": answer})
+    if len(history) > 10:
+        conversation_histories[topic] = history[-10:]
 
     total_time = (time.time() - start_time) * 1000
 
     return QueryResponse(
         answer=answer,
+        topic=topic,
         is_cached=False,
         latency_ms=round(total_time, 2),
         similarity_score=None,
@@ -126,38 +151,46 @@ def handle_query(req: QueryRequest):
 def handle_ingest(req: IngestRequest):
     title = req.title.strip() or "Untitled_Doc"
     content = req.content.strip()
+    topic = req.topic.strip() or "default"
     if not content:
         raise HTTPException(status_code=400, detail="文檔內容不能為空")
 
-    stats = rag_pipeline.ingest_document(content, doc_name=title)
+    stats = rag_pipeline.ingest_document(content, doc_name=title, topic=topic)
+    kg = rag_pipeline.get_kg(topic)
     return {
         "status": "success",
+        "topic": topic,
         "doc_title": title,
         "chunks_indexed": stats["chunks"],
         "triplets_extracted": stats["triplets"],
-        "total_graph_nodes": rag_pipeline.kg.graph.number_of_nodes(),
-        "total_graph_edges": rag_pipeline.kg.graph.number_of_edges(),
+        "total_graph_nodes": kg.graph.number_of_nodes(),
+        "total_graph_edges": kg.graph.number_of_edges(),
         "current_memory_mb": get_current_memory_mb(),
     }
 
 
 @app.get("/api/status")
-def handle_status():
+def handle_status(topic: str = Query("default")):
+    kg = rag_pipeline.get_kg(topic)
+    coll = rag_pipeline.get_collection(topic)
+    history = conversation_histories.get(topic, [])
     return {
-        "cache_count": cache.count(),
-        "graph_nodes": rag_pipeline.kg.graph.number_of_nodes(),
-        "graph_edges": rag_pipeline.kg.graph.number_of_edges(),
-        "vector_chunks": rag_pipeline.collection.count(),
-        "conversation_turns": len(conversation_history) // 2,
+        "topic": topic,
+        "cache_count": cache.count(topic=topic),
+        "graph_nodes": kg.graph.number_of_nodes(),
+        "graph_edges": kg.graph.number_of_edges(),
+        "vector_chunks": coll.count(),
+        "conversation_turns": len(history) // 2,
         "current_memory_mb": get_current_memory_mb(),
+        "all_topics": rag_pipeline.list_topics(),
     }
 
 
 @app.post("/api/clear_history")
-def handle_clear_history():
-    global conversation_history
-    conversation_history.clear()
-    return {"status": "success", "message": "對話歷史記憶已清除"}
+def handle_clear_history(topic: str = Query("default")):
+    if topic in conversation_histories:
+        conversation_histories[topic].clear()
+    return {"status": "success", "message": f"主題 【{topic}】 的對話記憶已清除"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -168,7 +201,7 @@ def index_page():
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>語意快取 + GraphRAG 本機知識庫</title>
+  <title>語意快取 + GraphRAG 多主題知識庫</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -195,7 +228,7 @@ def index_page():
       flex-direction: column;
     }
     header {
-      padding: 1.2rem 2rem;
+      padding: 1rem 2rem;
       border-bottom: 1px solid var(--card-border);
       display: flex;
       justify-content: space-between;
@@ -204,13 +237,34 @@ def index_page():
       backdrop-filter: blur(12px);
     }
     .brand { font-size: 1.25rem; font-weight: 700; background: linear-gradient(90deg, #60a5fa, #a78bfa); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    
+    .topic-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(30, 41, 59, 0.6);
+      padding: 6px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--card-border);
+    }
+    .topic-select {
+      background: transparent;
+      border: none;
+      color: #fff;
+      font-weight: 600;
+      font-size: 0.95rem;
+      outline: none;
+      cursor: pointer;
+    }
+    .topic-select option { background: #1e293b; color: #fff; }
+
     .header-badges { display: flex; gap: 10px; align-items: center; }
-    .status-badge { font-size: 0.85rem; color: var(--accent-cyan); background: rgba(6, 182, 212, 0.1); border: 1px solid rgba(6, 182, 212, 0.25); padding: 4px 12px; border-radius: 999px; }
     .mem-badge { font-size: 0.85rem; color: #a78bfa; background: rgba(139, 92, 246, 0.1); border: 1px solid rgba(139, 92, 246, 0.25); padding: 4px 12px; border-radius: 999px; font-weight: 600; }
+    .status-badge { font-size: 0.85rem; color: var(--accent-cyan); background: rgba(6, 182, 212, 0.1); border: 1px solid rgba(6, 182, 212, 0.25); padding: 4px 12px; border-radius: 999px; }
     
     .container {
-      max-width: 1200px;
-      margin: 2rem auto;
+      max-width: 1240px;
+      margin: 1.5rem auto;
       padding: 0 1.5rem;
       display: grid;
       grid-template-columns: 380px 1fr;
@@ -227,7 +281,7 @@ def index_page():
       flex-direction: column;
       box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
     }
-    h2 { font-size: 1.1rem; margin-bottom: 1rem; color: #e5e7eb; display: flex; align-items: center; justify-content: space-between; }
+    h2 { font-size: 1.05rem; margin-bottom: 1rem; color: #e5e7eb; display: flex; align-items: center; justify-content: space-between; }
     
     input, textarea {
       width: 100%;
@@ -247,7 +301,7 @@ def index_page():
       background: linear-gradient(135deg, #2563eb, #3b82f6);
       color: #fff;
       border: none;
-      padding: 10px 18px;
+      padding: 10px 16px;
       border-radius: 8px;
       font-weight: 600;
       cursor: pointer;
@@ -301,6 +355,7 @@ def index_page():
     }
     .badge-hit { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
     .badge-miss { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+    .badge-topic { background: rgba(96, 165, 250, 0.15); color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.3); }
     
     .facts-list {
       background: rgba(15, 23, 42, 0.4);
@@ -330,53 +385,121 @@ def index_page():
 </head>
 <body>
   <header>
-    <div class="brand">⚡ SemanticCache + GraphRAG 本機知識庫</div>
+    <div class="brand">⚡ SemanticCache + GraphRAG 多主題知識庫</div>
+    
+    <!-- 頂部主題切換器 -->
+    <div class="topic-bar">
+      <span style="font-size: 0.85rem; color: var(--text-muted);">📚 主題工作區:</span>
+      <select id="topic-selector" class="topic-select" onchange="onTopicChange()">
+        <option value="default">default (預設)</option>
+      </select>
+      <button class="btn-secondary" onclick="promptCreateTopic()" style="padding: 2px 8px; font-size: 0.8rem;">➕ 新增主題</button>
+    </div>
+
     <div class="header-badges">
       <div class="mem-badge" id="top-mem">🧠 實體記憶體: -- MB</div>
-      <div class="status-badge" id="backend-status">● 守護行程運作中 (M2 16GB)</div>
+      <div class="status-badge" id="backend-status">● 守護行程 (M2 16GB)</div>
     </div>
   </header>
 
   <div class="container">
     <!-- 左側：知識匯入與狀態 -->
     <div class="panel">
-      <h2>📥 匯入知識文檔</h2>
-      <input type="text" id="doc-title" placeholder="文檔標題 (例：AI_產業分析)">
-      <textarea id="doc-content" placeholder="請在此貼上文章內容或 Markdown 筆記... (系統將自動完成段落切塊並抽取實體關聯圖譜)"></textarea>
-      <button onclick="ingestDoc()" id="btn-ingest">🚀 匯入並建立圖譜</button>
+      <h2>
+        <span>📥 匯入知識文檔</span>
+        <span id="current-topic-tag" style="font-size: 0.8rem; color: var(--accent-cyan);">[主題: default]</span>
+      </h2>
+      <input type="text" id="doc-title" placeholder="文檔標題 (例：AI_晶片代工關係)">
+      <textarea id="doc-content" placeholder="請在此貼上文章內容或 Markdown 筆記... (系統將自動完成段落切塊並抽取該主題專屬的實體圖譜)"></textarea>
+      <button onclick="ingestDoc()" id="btn-ingest">🚀 匯入至當前主題</button>
 
       <div class="stats-grid">
-        <div class="stat-box">語意快取筆數<div class="stat-val" id="stat-cache">-</div></div>
+        <div class="stat-box">當前主題快取筆數<div class="stat-val" id="stat-cache">-</div></div>
         <div class="stat-box">本機記憶體佔用<div class="stat-val" id="stat-mem" style="color:#a78bfa;">- MB</div></div>
-        <div class="stat-box">圖譜節點 (Nodes)<div class="stat-val" id="stat-nodes">-</div></div>
-        <div class="stat-box">圖譜關係邊 (Edges)<div class="stat-val" id="stat-edges">-</div></div>
+        <div class="stat-box">主題圖譜節點 (Nodes)<div class="stat-val" id="stat-nodes">-</div></div>
+        <div class="stat-box">主題圖譜關係 (Edges)<div class="stat-val" id="stat-edges">-</div></div>
       </div>
     </div>
 
     <!-- 右側：智慧問答聊天區 -->
     <div class="panel">
       <h2>
-        <span>💬 知識庫即時問答 (多輪記憶已啟用)</span>
-        <button class="btn-secondary" onclick="clearChat()">🧹 清除對話記憶</button>
+        <span id="chat-title">💬 知識庫即時問答</span>
+        <button class="btn-secondary" onclick="clearChat()">🧹 清除當前主題記憶</button>
       </h2>
       <div class="chat-box" id="chat-box">
         <div class="message msg-assistant">
-          👋 你好！我是你的本機私有知識庫助手。<br>
-          已啟用 <strong>語意快取 (Semantic Cache)</strong>、<strong>GraphRAG 知識圖譜</strong> 與 <strong>多輪對話記憶庫</strong>。請在下方輸入你想詢問的問題！
+          👋 你好！我是你的本機多主題私有知識庫助手。<br>
+          已啟用 <strong>語意快取 (Semantic Cache)</strong>、<strong>GraphRAG 知識圖譜</strong> 與 <strong>主題記憶庫</strong>。請選擇主題並在下方提問！
         </div>
       </div>
 
       <div style="display: flex; gap: 8px;">
-        <input type="text" id="user-input" placeholder="詢問任何問題... (支援多輪上下文與跨實體圖譜推理)" onkeydown="if(event.key==='Enter') sendQuery()">
+        <input type="text" id="user-input" placeholder="在當前主題下提問... (支援跨實體圖譜關聯推理)" onkeydown="if(event.key==='Enter') sendQuery()">
         <button onclick="sendQuery()" style="width: 120px;" id="btn-send">發送提問</button>
       </div>
     </div>
   </div>
 
   <script>
+    let currentTopic = 'default';
+
+    async function fetchTopics() {
+      try {
+        const res = await fetch('/api/topics');
+        const data = await res.json();
+        const sel = document.getElementById('topic-selector');
+        sel.innerHTML = '';
+        data.topics.forEach(t => {
+          const opt = document.createElement('option');
+          opt.value = t;
+          opt.innerText = t + (t === 'default' ? ' (預設)' : '');
+          if (t === currentTopic) opt.selected = true;
+          sel.appendChild(opt);
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function promptCreateTopic() {
+      const name = prompt('請輸入新主題工作區名稱 (例: medical, legal, nvidia_project):');
+      if (!name || !name.trim()) return;
+      const safeName = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      
+      try {
+        const res = await fetch('/api/topics', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({topic: safeName})
+        });
+        const data = await res.json();
+        currentTopic = safeName;
+        await fetchTopics();
+        onTopicChange();
+      } catch (e) {
+        alert('建立主題失敗: ' + e);
+      }
+    }
+
+    function onTopicChange() {
+      currentTopic = document.getElementById('topic-selector').value;
+      document.getElementById('current-topic-tag').innerText = `[主題: ${currentTopic}]`;
+      document.getElementById('chat-title').innerText = `💬 知識庫即時問答 (${currentTopic})`;
+      
+      const chatBox = document.getElementById('chat-box');
+      chatBox.innerHTML = `
+        <div class="message msg-assistant">
+          🔄 已切換至主題工作區：<strong>【${currentTopic}】</strong>。<br>
+          後續的所有知識檢索、向量搜尋與語意快取將在此主題獨立運行！
+        </div>
+      `;
+      updateStats();
+    }
+
     async function updateStats() {
       try {
-        const res = await fetch('/api/status');
+        const res = await fetch(`/api/status?topic=${encodeURIComponent(currentTopic)}`);
         const data = await res.json();
         document.getElementById('stat-cache').innerText = data.cache_count;
         document.getElementById('stat-nodes').innerText = data.graph_nodes;
@@ -389,13 +512,13 @@ def index_page():
     }
 
     async function clearChat() {
-      if (!confirm('確定要清除對話歷史記憶嗎？')) return;
+      if (!confirm(`確定要清除主題【${currentTopic}】的對話歷史記憶嗎？`)) return;
       try {
-        await fetch('/api/clear_history', {method: 'POST'});
+        await fetch(`/api/clear_history?topic=${encodeURIComponent(currentTopic)}`, {method: 'POST'});
         const chatBox = document.getElementById('chat-box');
         chatBox.innerHTML = `
           <div class="message msg-assistant">
-            🧹 對話歷史記憶已清除完成。請隨時開始新的提問！
+            🧹 主題【${currentTopic}】的歷史記憶已清除完成。
           </div>
         `;
         updateStats();
@@ -411,16 +534,16 @@ def index_page():
 
       const btn = document.getElementById('btn-ingest');
       btn.disabled = true;
-      btn.innerText = '⏳ 處理中 (切塊與萃取圖譜)...';
+      btn.innerText = `⏳ 匯入至 ${currentTopic} 中...`;
 
       try {
         const res = await fetch('/api/ingest', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({title, content})
+          body: JSON.stringify({title, content, topic: currentTopic})
         });
         const data = await res.json();
-        alert(`✅ 匯入成功！\\n- 索引向量塊：${data.chunks_indexed} 個\\n- 萃取實體關係：${data.triplets_extracted} 個`);
+        alert(`✅ 成功匯入至主題【${currentTopic}】！\\n- 索引向量塊：${data.chunks_indexed} 個\\n- 萃取實體關係：${data.triplets_extracted} 個`);
         document.getElementById('doc-title').value = '';
         document.getElementById('doc-content').value = '';
         updateStats();
@@ -428,7 +551,7 @@ def index_page():
         alert('匯入失敗：' + e);
       } finally {
         btn.disabled = false;
-        btn.innerText = '🚀 匯入並建立圖譜';
+        btn.innerText = '🚀 匯入至當前主題';
       }
     }
 
@@ -439,18 +562,15 @@ def index_page():
 
       const chatBox = document.getElementById('chat-box');
       
-      // 顯示使用者提問
       const userMsg = document.createElement('div');
       userMsg.className = 'message msg-user';
       userMsg.innerText = question;
       chatBox.appendChild(userMsg);
       input.value = '';
 
-      // 載入中佔位
       const loadingMsg = document.createElement('div');
       loadingMsg.className = 'message msg-assistant';
-      loadingMsg.id = 'loading-placeholder';
-      loadingMsg.innerText = '🔍 檢索中 (檢查語意快取 / 遍歷知識圖譜)...';
+      loadingMsg.innerText = `🔍 正在【${currentTopic}】主題中檢索 (快取 / 知識圖譜)...`;
       chatBox.appendChild(loadingMsg);
       chatBox.scrollTop = chatBox.scrollHeight;
 
@@ -458,7 +578,7 @@ def index_page():
         const res = await fetch('/api/query', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({question})
+          body: JSON.stringify({question, topic: currentTopic})
         });
         const data = await res.json();
         
@@ -467,7 +587,8 @@ def index_page():
         const botMsg = document.createElement('div');
         botMsg.className = 'message msg-assistant';
 
-        let badgeHtml = data.is_cached
+        let badgeHtml = `<span class="badge badge-topic">📂 ${data.topic}</span>`;
+        badgeHtml += data.is_cached
           ? `<span class="badge badge-hit">🎯 語意快取命中 (相似度 ${data.similarity_score})</span>`
           : `<span class="badge badge-miss">🤖 GraphRAG 混合生成</span>`;
         badgeHtml += `<span style="font-size:0.75rem; color:#9ca3af;">⏱️ 耗時 ${data.latency_ms} ms</span>`;
@@ -491,8 +612,8 @@ def index_page():
       }
     }
 
-    updateStats();
-    setInterval(updateStats, 5000); // 每 5 秒自動更新記憶體與圖譜狀態
+    fetchTopics().then(updateStats);
+    setInterval(updateStats, 5000);
   </script>
 </body>
 </html>
@@ -500,47 +621,61 @@ def index_page():
 
 
 def run_cli():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--topic", type=str, default="default", help="指定主題工作區")
+    cli_args, _ = parser.parse_known_args()
+    active_topic = cli_args.topic
+
     print("=" * 65)
-    print("🚀 啟動互動式命令列 (CLI 模式) - 語意快取 + GraphRAG 知識庫")
-    print("   (支援多輪上下文記憶，輸入 'clear' 清除記憶，'exit' 退出)")
+    print(f"🚀 啟動互動式命令列 (CLI 模式) - 主題工作區: 【{active_topic}】")
+    print("   (輸入 'topic <名稱>' 切換主題，'clear' 清除記憶，'exit' 退出)")
     print("=" * 65)
 
     while True:
         try:
-            q = input("\n👉 請輸入問題: ").strip()
+            q = input(f"\n👉 [{active_topic}] 請輸入問題: ").strip()
             if not q:
                 continue
             if q.lower() in ["exit", "quit"]:
                 print("👋 再見！")
                 break
+            if q.lower().startswith("topic "):
+                new_topic = q.split(" ", 1)[1].strip()
+                if new_topic:
+                    active_topic = new_topic
+                    print(f"🔄 已切換至主題：【{active_topic}】")
+                continue
             if q.lower() == "clear":
-                conversation_history.clear()
-                print("🧹 對話記憶已清空。")
+                if active_topic in conversation_histories:
+                    conversation_histories[active_topic].clear()
+                print(f"🧹 主題【{active_topic}】對話記憶已清空。")
                 continue
 
             start = time.time()
-            cached_res = cache.get(q)
+            cached_res = cache.get(q, topic=active_topic)
+            history = conversation_histories.setdefault(active_topic, [])
+
             if cached_res:
                 ans, score = cached_res
-                conversation_history.append({"role": "user", "text": q})
-                conversation_history.append({"role": "assistant", "text": ans})
+                history.append({"role": "user", "text": q})
+                history.append({"role": "assistant", "text": ans})
                 ms = (time.time() - start) * 1000
                 print(f"🎯 【快取命中 (Cache Hit)】! 相似度: {score:.4f} (耗時 {ms:.2f} ms)")
                 print(f"📝 回答: {ans.strip()}")
             else:
-                print("💨 【快取未命中】執行 GraphRAG 混合檢索中...")
+                print(f"💨 【快取未命中】正在【{active_topic}】主題執行 GraphRAG 混合檢索...")
                 context_prefix = ""
-                if conversation_history:
+                if history:
                     recent = "\n".join(
-                        [f"{m['role']}: {m['text']}" for m in conversation_history[-4:]]
+                        [f"{m['role']}: {m['text']}" for m in history[-4:]]
                     )
                     context_prefix = f"【近期對話歷史記憶】\n{recent}\n\n"
 
-                res = rag_pipeline.query(context_prefix + q)
+                res = rag_pipeline.query(context_prefix + q, topic=active_topic)
                 ans = res["answer"]
-                cache.set(q, ans)
-                conversation_history.append({"role": "user", "text": q})
-                conversation_history.append({"role": "assistant", "text": ans})
+                cache.set(q, ans, topic=active_topic)
+                history.append({"role": "user", "text": q})
+                history.append({"role": "assistant", "text": ans})
                 ms = (time.time() - start) * 1000
                 print(f"🤖 【GraphRAG 生成】(總耗時 {ms:.2f} ms)")
                 if res["graph_facts"]:
@@ -557,6 +692,7 @@ def run_cli():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", action="store_true", help="以純命令列互動模式執行")
+    parser.add_argument("--topic", type=str, default="default", help="指定初始主題 (CLI 模式有效)")
     parser.add_argument("--port", type=int, default=8000, help="Web 服務連接埠")
     args = parser.parse_args()
 
@@ -564,7 +700,7 @@ if __name__ == "__main__":
         run_cli()
     else:
         print("=" * 65)
-        print("🌐 啟動 FastAPI Web 知識庫服務...")
+        print("🌐 啟動 FastAPI Web 多主題知識庫服務...")
         print(f"👉 請在瀏覽器開啟: http://127.0.0.1:{args.port}")
         print("=" * 65)
         uvicorn.run(app, host="127.0.0.1", port=args.port)

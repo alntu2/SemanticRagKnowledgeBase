@@ -10,13 +10,16 @@
 1. **雙層加速架構 (Dual-Tier Acceleration)**
    * **本地語意快取 (Semantic Cache Layer)：** 以向量相似度（預設 `>= 0.88`）攔截重複/相似查詢，秒級命中歷史問答，延遲 `< 50ms`，節省 API 配額與網路開銷。
    * **知識圖譜增強檢索 (GraphRAG)：** 自動抽取實體三元組 (Entity Triplets)，構建關係圖譜，支援跨段落多跳躍 (Multi-hop) 關聯推理。
-2. **完全免費運作 (100% Free Tier)**
+2. **多主題工作區隔離 (Multi-Topic / Workspace Isolation)**
+   * 支援自由建立多個不同專業主題（如：`技術筆記`、`法律合約`、`醫療研究`、`投資理財`）。
+   * 每個主題享有獨立的**向量集合 (Vector Collections)**、**實體關係圖譜 (Graph Namespaces)** 與 **語意快取 (Scoped Cache)**，徹底杜絕跨領域語意污染。
+3. **完全免費運作 (100% Free Tier)**
    * 主力推論：Google Gemini 3.6 Flash
    * 向量嵌入：Google `gemini-embedding-2`
    * 本地儲存：ChromaDB + NetworkX，零外部資料庫依賴。
-3. **MacBook Air M2 友善**
+4. **MacBook Air M2 友善**
    * 無需本地載入龐大 LLM 權重，整體系統實體記憶體佔用 **< 200 MB**，零發熱、不降頻。
-4. **守護行程 (Daemon) 與即時記憶體監控**
+5. **守護行程 (Daemon) 與即時記憶體監控**
    * 一鍵背景啟動/停止腳本 (`server.sh`)。
    * Web 介面即時動態展示系統記憶體用量與知識圖譜拓撲統計。
    * 支援多輪上下文對話記憶 (Conversation Memory)。

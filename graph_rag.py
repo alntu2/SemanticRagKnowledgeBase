@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import time
 import uuid
 from typing import Any, Dict, List, Set, Tuple
 import chromadb
@@ -14,10 +15,13 @@ load_dotenv(override=True)
 
 
 class KnowledgeGraph:
-    """輕量本機知識圖譜 (使用 NetworkX)"""
+    """輕量本機知識圖譜 (使用 NetworkX，支援多主題命名空間)"""
 
-    def __init__(self, storage_path: str = "./graph_db.json"):
-        self.storage_path = storage_path
+    def __init__(self, topic: str = "default", base_dir: str = "./graph_data"):
+        self.topic = "".join([c if c.isalnum() else "_" for c in topic.strip()]) or "default"
+        self.base_dir = base_dir
+        os.makedirs(base_dir, exist_ok=True)
+        self.storage_path = os.path.join(base_dir, f"graph_{self.topic}.json")
         self.graph = nx.DiGraph()
         self.load()
 
@@ -37,12 +41,10 @@ class KnowledgeGraph:
         visited_edges: Set[Tuple[str, str]] = set()
 
         for entity in entities:
-            # 支援部分模糊匹配圖譜節點
             matched_nodes = [
                 n for n in self.graph.nodes() if entity in n or n in entity
             ]
             for start_node in matched_nodes:
-                # 遍歷相鄰出邊與入邊 (1-hop)
                 for neighbor in self.graph.successors(start_node):
                     edge = (start_node, neighbor)
                     if edge not in visited_edges:
@@ -68,6 +70,7 @@ class KnowledgeGraph:
     def save(self) -> None:
         """持久化儲存圖譜為 JSON"""
         data = {
+            "topic": self.topic,
             "nodes": list(self.graph.nodes()),
             "edges": [
                 {"source": u, "target": v, "relation": d.get("relation", "")}
@@ -78,7 +81,7 @@ class KnowledgeGraph:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
     def load(self) -> None:
-        """載入既有圖譜資料"""
+        """載入既有主題圖譜資料"""
         if os.path.exists(self.storage_path):
             try:
                 with open(self.storage_path, "r", encoding="utf-8") as f:
@@ -94,49 +97,60 @@ class KnowledgeGraph:
 
 
 class GraphRAGPipeline:
-    """整合向量檢索 (Vector Search) 與知識圖譜 (GraphRAG) 的檢索管線"""
+    """整合向量檢索與多主題知識圖譜的 GraphRAG 檢索管線"""
 
-    def __init__(self, db_path: str = "./knowledge_db"):
+    def __init__(self, db_path: str = "./knowledge_db", graph_dir: str = "./graph_data"):
         self.api_key = os.getenv("GEMINI_API_KEY")
         self.chat_model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
         self.embed_model = os.getenv("EMBEDDING_MODEL", "gemini-embedding-2")
+        self.graph_dir = graph_dir
+        self.db_path = db_path
 
         self.client = genai.Client(api_key=self.api_key)
-        self.kg = KnowledgeGraph(storage_path="./knowledge_graph.json")
-
-        # 初始化向量庫
         os.makedirs(db_path, exist_ok=True)
         self.chroma_client = chromadb.PersistentClient(path=db_path)
-        self.collection = self.chroma_client.get_or_create_collection(
-            name="knowledge_chunks",
-            metadata={"hnsw:space": "cosine"},
-        )
 
-    def _get_embedding(self, text: str) -> list[float]:
-        result = self.client.models.embed_content(
-            model=self.embed_model,
-            contents=text,
-        )
-        if hasattr(result, "embedding") and hasattr(result.embedding, "values"):
-            return result.embedding.values
-        elif hasattr(result, "embeddings") and len(result.embeddings) > 0:
-            return result.embeddings[0].values
-        raise ValueError("無法解析嵌入向量")
+        self._graphs: Dict[str, KnowledgeGraph] = {}
+        self._collections: Dict[str, chromadb.Collection] = {}
 
-    def _split_text(self, text: str, chunk_size: int = 350) -> List[str]:
-        """簡單高效的段落切塊"""
-        paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-        chunks = []
-        for p in paragraphs:
-            if len(p) <= chunk_size:
-                chunks.append(p)
-            else:
-                for i in range(0, len(p), chunk_size):
-                    chunks.append(p[i : i + chunk_size])
-        return chunks
+    def get_kg(self, topic: str = "default") -> KnowledgeGraph:
+        """取得指定主題的知識圖譜實體"""
+        safe_topic = "".join([c if c.isalnum() else "_" for c in topic.strip()]) or "default"
+        if safe_topic not in self._graphs:
+            self._graphs[safe_topic] = KnowledgeGraph(topic=safe_topic, base_dir=self.graph_dir)
+        return self._graphs[safe_topic]
+
+    def get_collection(self, topic: str = "default") -> chromadb.Collection:
+        """取得指定主題的向量資料庫集合"""
+        safe_topic = "".join([c if c.isalnum() else "_" for c in topic.strip()]) or "default"
+        coll_name = f"chunks_{safe_topic}"
+        if coll_name not in self._collections:
+            self._collections[coll_name] = self.chroma_client.get_or_create_collection(
+                name=coll_name,
+                metadata={"hnsw:space": "cosine"},
+            )
+        return self._collections[coll_name]
+
+    def list_topics(self) -> List[str]:
+        """列出系統中所有已存在的主題工作區"""
+        topics = set(["default"])
+        # 從圖譜檔案掃描
+        if os.path.exists(self.graph_dir):
+            for fname in os.listdir(self.graph_dir):
+                if fname.startswith("graph_") and fname.endswith(".json"):
+                    topic_name = fname[6:-5]
+                    topics.add(topic_name)
+        # 從 Chroma 集合掃描
+        try:
+            for coll in self.chroma_client.list_collections():
+                if coll.name.startswith("chunks_"):
+                    topics.add(coll.name[7:])
+        except Exception:
+            pass
+        return sorted(list(topics))
 
     def _generate_with_retry(self, contents: Any, config: Any = None, max_retries: int = 3):
-        """處理 Google API 503 暫態過載之指數退避重試 (Exponential Backoff)"""
+        """處理 Google API 503 暫態過載之指數退避重試"""
         last_error = None
         for attempt in range(max_retries):
             try:
@@ -152,8 +166,29 @@ class GraphRAGPipeline:
                 time.sleep(wait_time)
         raise last_error
 
+    def _get_embedding(self, text: str) -> list[float]:
+        result = self.client.models.embed_content(
+            model=self.embed_model,
+            contents=text,
+        )
+        if hasattr(result, "embedding") and hasattr(result.embedding, "values"):
+            return result.embedding.values
+        elif hasattr(result, "embeddings") and len(result.embeddings) > 0:
+            return result.embeddings[0].values
+        raise ValueError("無法解析嵌入向量")
+
+    def _split_text(self, text: str, chunk_size: int = 350) -> List[str]:
+        paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+        chunks = []
+        for p in paragraphs:
+            if len(p) <= chunk_size:
+                chunks.append(p)
+            else:
+                for i in range(0, len(p), chunk_size):
+                    chunks.append(p[i : i + chunk_size])
+        return chunks
+
     def extract_triplets(self, text: str) -> List[Dict[str, str]]:
-        """利用 Gemini 3.6 Flash 結構化提取實體三元組 (Triplets)"""
         prompt = f"""請從以下文本中提取關鍵實體之間的關係三元組 (主體, 關係, 客體)。
 請嚴格使用繁體中文，並以純 JSON 格式輸出：
 {{"triplets": [{{"source": "實體A", "relation": "關係動作", "target": "實體B"}}]}}
@@ -174,48 +209,54 @@ class GraphRAGPipeline:
         except Exception:
             return []
 
-    def ingest_document(self, text: str, doc_name: str = "doc") -> Dict[str, int]:
-        """匯入知識文檔：同時完成向量索引與知識圖譜構建"""
+    def ingest_document(self, text: str, doc_name: str = "doc", topic: str = "default") -> Dict[str, int]:
+        """匯入知識文檔至指定主題"""
+        collection = self.get_collection(topic)
+        kg = self.get_kg(topic)
         chunks = self._split_text(text)
         new_triplets_count = 0
 
         for idx, chunk in enumerate(chunks):
-            # 1. 存入 Chroma 向量庫
-            chunk_id = f"{doc_name}_chunk_{idx}_{uuid.uuid4().hex[:6]}"
+            chunk_id = f"{topic}_{doc_name}_chunk_{idx}_{uuid.uuid4().hex[:6]}"
             emb = self._get_embedding(chunk)
-            self.collection.add(
+            collection.add(
                 ids=[chunk_id],
                 embeddings=[emb],
                 documents=[chunk],
-                metadatas=[{"doc_name": doc_name, "chunk_index": idx}],
+                metadatas=[{"doc_name": doc_name, "chunk_index": idx, "topic": topic}],
             )
 
-            # 2. 提取三元組並加入圖譜
             triplets = self.extract_triplets(chunk)
             for t in triplets:
                 if t.get("source") and t.get("relation") and t.get("target"):
-                    self.kg.add_triplet(t["source"], t["relation"], t["target"])
+                    kg.add_triplet(t["source"], t["relation"], t["target"])
                     new_triplets_count += 1
 
-        self.kg.save()
+        kg.save()
         return {"chunks": len(chunks), "triplets": new_triplets_count}
 
-    def query(self, question: str, top_k: int = 3) -> Dict[str, Any]:
-        """GraphRAG 混合問答：向量檢索 + 圖譜遍歷關聯 facts"""
+    def query(self, question: str, topic: str = "default", top_k: int = 3) -> Dict[str, Any]:
+        """GraphRAG 指定主題混合檢索"""
+        collection = self.get_collection(topic)
+        kg = self.get_kg(topic)
+
         # 1. 向量相似度檢索
-        q_emb = self._get_embedding(question)
-        search_res = self.collection.query(
-            query_embeddings=[q_emb],
-            n_results=min(top_k, max(1, self.collection.count())),
-            include=["documents"],
-        )
-        retrieved_chunks = search_res["documents"][0] if search_res["documents"] else []
+        retrieved_chunks = []
+        if collection.count() > 0:
+            q_emb = self._get_embedding(question)
+            search_res = collection.query(
+                query_embeddings=[q_emb],
+                n_results=min(top_k, collection.count()),
+                include=["documents"],
+            )
+            if search_res["documents"]:
+                retrieved_chunks = search_res["documents"][0]
 
-        # 2. 提取問題中的潛在關鍵實體並遍歷知識圖譜
+        # 2. 實體圖譜遍歷
         candidate_entities = [w for w in re.split(r"[\s,，、？?與和的]", question) if len(w) >= 2]
-        graph_facts = self.kg.get_related_facts(candidate_entities)
+        graph_facts = kg.get_related_facts(candidate_entities)
 
-        # 3. 組裝 Context
+        # 3. 提示詞組裝
         context_parts = []
         if retrieved_chunks:
             context_parts.append("### 【相關文檔段落 (Vector Chunks)】")
@@ -227,12 +268,10 @@ class GraphRAGPipeline:
             for fact in graph_facts:
                 context_parts.append(f"- {fact}")
 
-        full_context = "\n".join(context_parts)
+        full_context = "\n".join(context_parts) if context_parts else "（目前主題尚無特定背景文檔）"
 
-        # 4. 生成最終回答
-        system_prompt = f"""你是一個精準的知識庫問答助手。
-請依據下方提供的「相關文檔段落」與「知識圖譜關聯事實」來回答使用者的問題。
-若有圖譜中的推論關係，請明確指出。嚴格使用繁體中文。
+        system_prompt = f"""你是一個精準的知識庫問答助手。目前處理的主題領域為：【{topic}】。
+請依據下方提供的背景知識回答使用者的問題。若有知識圖譜的關聯推論，請明確指出。嚴格使用繁體中文。
 
 【背景知識】
 {full_context}
@@ -240,14 +279,13 @@ class GraphRAGPipeline:
 使用者問題：{question}
 請提供清晰、條理分明的解答：
 """
-        response = self._generate_with_retry(
-            contents=system_prompt,
-        )
+        response = self._generate_with_retry(contents=system_prompt)
 
         return {
             "answer": response.text,
+            "topic": topic,
             "retrieved_chunks": retrieved_chunks,
             "graph_facts": graph_facts,
-            "nodes_count": self.kg.graph.number_of_nodes(),
-            "edges_count": self.kg.graph.number_of_edges(),
+            "nodes_count": kg.graph.number_of_nodes(),
+            "edges_count": kg.graph.number_of_edges(),
         }
