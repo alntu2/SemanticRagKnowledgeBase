@@ -1,4 +1,4 @@
-# /Users/yiching/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/test_api.py
+# /Users/<user>/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/test_api.py
 import os
 from dotenv import load_dotenv
 from google import genai

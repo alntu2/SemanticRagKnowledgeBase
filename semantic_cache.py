@@ -1,4 +1,4 @@
-# /Users/yiching/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/semantic_cache.py
+# /Users/<user>/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/semantic_cache.py
 import os
 import time
 import uuid

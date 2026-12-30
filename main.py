@@ -1,4 +1,4 @@
-# /Users/yiching/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/main.py
+# /Users/<user>/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/main.py
 import argparse
 import os
 import resource

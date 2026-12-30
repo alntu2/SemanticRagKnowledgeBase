@@ -1,5 +1,5 @@
 #!/bin/bash
-# /Users/yiching/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/server.sh
+# /Users/<user>/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/server.sh
 # 知識庫服務守護行程 (Daemon) 管理腳本
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

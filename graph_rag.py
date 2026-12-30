@@ -1,4 +1,4 @@
-# /Users/yiching/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/graph_rag.py
+# /Users/<user>/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/graph_rag.py
 import json
 import os
 import re

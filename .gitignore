@@ -1,4 +1,4 @@
-# /Users/yiching/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/.gitignore
+# /Users/<user>/repo06/wrk_antigravity/71_SemanticRagKnowledgeBase/.gitignore
 # 環境變數與機密金鑰 (絕對禁止上傳)
 .env
 .env.*
